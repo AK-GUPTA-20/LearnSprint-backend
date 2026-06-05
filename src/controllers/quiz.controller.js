@@ -36,12 +36,14 @@ const generateQuiz = catchAsyncError(async (req, res, next) => {
   // Get the newly created quiz session (last entry)
   const session = user.quizHistory[user.quizHistory.length - 1];
 
-  // Return questions WITHOUT correctAnswer and explanation (prevent cheating)
-  const sanitizedQuestions = questions.map((q) => ({
-    id:         q.id,
-    question:   q.question,
-    difficulty: q.difficulty,
-    options:    q.options,
+  // Return full questions including correctAnswer and explanation
+  const fullQuestions = questions.map((q) => ({
+    id:            q.id,
+    question:      q.question,
+    difficulty:    q.difficulty,
+    options:       q.options,
+    correctAnswer: q.correctAnswer,
+    explanation:   q.explanation,
   }));
 
   res.status(200).json({
@@ -54,31 +56,8 @@ const generateQuiz = catchAsyncError(async (req, res, next) => {
       medium: questions.filter((q) => q.difficulty === "medium").length,
       hard:   questions.filter((q) => q.difficulty === "hard").length,
     },
-    questions: sanitizedQuestions,
+    questions: fullQuestions,
   });
 });
 
-/**
- * GET /api/v1/quiz/history
- * Returns the authenticated user's quiz generation history.
- */
-const getQuizHistory = catchAsyncError(async (req, res, next) => {
-  const user = await User.findById(req.user._id).select("quizHistory");
-
-  res.status(200).json({
-    success: true,
-    count: user.quizHistory.length,
-    history: user.quizHistory
-      .slice()
-      .reverse() // most recent first
-      .map((h) => ({
-        quizId:         h._id,
-        topic:          h.topic,
-        totalQuestions: h.totalQuestions,
-        isSubmitted:    h.isSubmitted,
-        generatedAt:    h.generatedAt,
-      })),
-  });
-});
-
-module.exports = { generateQuiz, getQuizHistory };
+module.exports = { generateQuiz };

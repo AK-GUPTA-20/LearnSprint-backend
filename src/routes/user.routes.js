@@ -5,6 +5,7 @@ const {
   getProfile,
   updateProfile,
   getActiveStudyPlan,
+  getProgress,
   createReminder,
   getReminders,
   completeReminder,
@@ -30,6 +31,9 @@ router.patch("/profile", validateProfileUpdate, updateProfile);
 
 // Study Plans
 router.get("/study-plans/active", getActiveStudyPlan);
+
+// Progress Report
+router.get("/progress", getProgress);
 
 // Assessments
 router.post("/assessments/submit", validateSubmitAssessment, submitAssessment);

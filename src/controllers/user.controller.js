@@ -1,7 +1,6 @@
 const catchAsyncError = require("../middlewares/catchAsyncError");
 const { ErrorHandler } = require("../middlewares/error");
 const User = require("../models/user.model");
-const { generateQuizQuestions } = require("../utils/gemini");
 
 // ─── PROFILE ────────────────────────────────────────────────────────────────
 
@@ -130,6 +129,55 @@ const completeReminder = catchAsyncError(async (req, res, next) => {
   res.status(200).json({ success: true, message: "Reminder marked as completed." });
 });
 
+// ─── STREAK HELPER ──────────────────────────────────────────────────────────
+
+/**
+ * Updates the user's streak based on today's date.
+ * - Same day as lastActiveDate → no change (already counted)
+ * - Exactly 1 day gap          → increment streak
+ * - Gap > 1 day                → reset streak to 1
+ * Always updates lastActiveDate to today and bestStreak if exceeded.
+ */
+const updateStreak = (streak) => {
+  const today     = new Date();
+  const todayStr  = today.toISOString().split("T")[0]; // "YYYY-MM-DD"
+
+  if (!streak.lastActiveDate) {
+    // First ever activity
+    streak.currentStreak  = 1;
+    streak.bestStreak     = 1;
+    streak.lastActiveDate = today;
+    return;
+  }
+
+  const lastStr  = streak.lastActiveDate.toISOString().split("T")[0];
+
+  if (lastStr === todayStr) {
+    // Already active today — no change
+    return;
+  }
+
+  // Calculate day gap
+  const lastDate = new Date(lastStr);
+  const todayDate = new Date(todayStr);
+  const diffDays = Math.round((todayDate - lastDate) / (1000 * 60 * 60 * 24));
+
+  if (diffDays === 1) {
+    // Consecutive day — increment
+    streak.currentStreak += 1;
+  } else {
+    // Gap > 1 day — reset
+    streak.currentStreak = 1;
+  }
+
+  // Update best streak
+  if (streak.currentStreak > streak.bestStreak) {
+    streak.bestStreak = streak.currentStreak;
+  }
+
+  streak.lastActiveDate = today;
+};
+
 // ─── ASSESSMENTS ────────────────────────────────────────────────────────────
 
 // POST /api/v1/assessments/submit
@@ -147,7 +195,7 @@ const submitAssessment = catchAsyncError(async (req, res, next) => {
   }
 
   // Load user and find the quiz session
-  const user = await User.findById(req.user._id).select("quizHistory assessmentHistory");
+  const user = await User.findById(req.user._id).select("quizHistory assessmentHistory streak");
 
   const session = user.quizHistory.id(quizId);
   if (!session) {
@@ -187,10 +235,14 @@ const submitAssessment = catchAsyncError(async (req, res, next) => {
   if (score >= 7)      classification = "advanced";
   else if (score >= 4) classification = "intermediate";
 
-  // Mark quiz session as submitted
-  session.isSubmitted = true;
+  // Mark quiz session as submitted + write score back to quizHistory
+  session.isSubmitted    = true;
+  session.score          = score;
+  session.percentage     = percentage;
+  session.classification = classification;
+  session.submittedAt    = new Date();
 
-  // Save assessment result
+  // Also persist in assessmentHistory for dedicated history queries
   user.assessmentHistory.push({
     quizId:         session._id,
     topic:          session.topic,
@@ -201,6 +253,9 @@ const submitAssessment = catchAsyncError(async (req, res, next) => {
     percentage,
     classification,
   });
+
+  // Update streak
+  updateStreak(user.streak);
 
   await user.save();
 
@@ -214,6 +269,11 @@ const submitAssessment = catchAsyncError(async (req, res, next) => {
       totalQuestions: TOTAL_QUESTIONS,
       percentage:     `${percentage}%`,
       classification,
+    },
+    streak: {
+      currentStreak:  user.streak.currentStreak,
+      bestStreak:     user.streak.bestStreak,
+      lastActiveDate: user.streak.lastActiveDate,
     },
     breakdown,
   });
@@ -232,10 +292,112 @@ const submitFeedback = catchAsyncError(async (req, res, next) => {
   res.status(201).json({ success: true, message: "Feedback submitted successfully." });
 });
 
+// ─── PROGRESS REPORT ────────────────────────────────────────────────────────
+
+// GET /api/v1/progress
+const getProgress = catchAsyncError(async (req, res, next) => {
+  const user = await User.findById(req.user._id).select(
+    "profile streak quizHistory assessmentHistory studyPlans reminders"
+  ).populate("profile.targetSkillId", "skillName category");
+
+  // ── Quiz stats ────────────────────────────────────────────────────────────
+  const submitted  = user.quizHistory.filter((q) => q.isSubmitted);
+  const scores     = submitted.map((q) => q.score).filter((s) => s !== null);
+  const totalQuizzes    = user.quizHistory.length;
+  const totalSubmitted  = submitted.length;
+  const avgScore        = scores.length
+    ? parseFloat((scores.reduce((a, b) => a + b, 0) / scores.length).toFixed(2))
+    : null;
+  const bestScore       = scores.length ? Math.max(...scores) : null;
+  const avgPercentage   = submitted.length
+    ? parseFloat(
+        (submitted.reduce((a, q) => a + (q.percentage || 0), 0) / submitted.length).toFixed(2)
+      )
+    : null;
+
+  // Level counts
+  const levelCounts = { beginner: 0, intermediate: 0, advanced: 0 };
+  submitted.forEach((q) => { if (q.classification) levelCounts[q.classification]++; });
+
+  // Topic breakdown
+  const topicMap = {};
+  submitted.forEach((q) => {
+    if (!topicMap[q.topic]) topicMap[q.topic] = { attempts: 0, bestScore: 0, latestScore: 0 };
+    topicMap[q.topic].attempts++;
+    topicMap[q.topic].bestScore   = Math.max(topicMap[q.topic].bestScore, q.score || 0);
+    topicMap[q.topic].latestScore = q.score || 0;
+  });
+  const topicBreakdown = Object.entries(topicMap).map(([topic, data]) => ({ topic, ...data }));
+
+  // ── Quiz history (most recent first, no questions array) ──────────────────
+  const quizHistory = user.quizHistory
+    .slice()
+    .reverse()
+    .map((q) => ({
+      quizId:         q._id,
+      topic:          q.topic,
+      isSubmitted:    q.isSubmitted,
+      score:          q.score !== null ? `${q.score} / 10` : null,
+      percentage:     q.percentage !== null ? `${q.percentage}%` : null,
+      classification: q.classification,
+      generatedAt:    q.generatedAt,
+      submittedAt:    q.submittedAt,
+    }));
+
+  // ── Study plans ───────────────────────────────────────────────────────────
+  const studyPlans = user.studyPlans.map((p) => ({
+    planId:       p._id,
+    status:       p.status,
+    durationDays: p.durationDays,
+    dailyHours:   p.dailyHours,
+    startDate:    p.startDate,
+    endDate:      p.endDate,
+    totalModules: p.modules.length,
+    completedModules: p.modules.filter((m) => m.completedAt).length,
+  }));
+
+  // ── Reminders summary ─────────────────────────────────────────────────────
+  const reminderStats = {
+    total:     user.reminders.length,
+    pending:   user.reminders.filter((r) => r.status === "pending").length,
+    completed: user.reminders.filter((r) => r.status === "completed").length,
+  };
+
+  // ── Response ──────────────────────────────────────────────────────────────
+  res.status(200).json({
+    success: true,
+    profile: {
+      fullName:    user.profile.fullName,
+      email:       user.email,
+      timezone:    user.profile.timezone,
+      targetSkill: user.profile.targetSkillId || null,
+      themePref:   user.profile.themePref,
+    },
+    streak: {
+      currentStreak: user.streak.currentStreak,
+      bestStreak:    user.streak.bestStreak,
+      lastActiveDate: user.streak.lastActiveDate || null,
+    },
+    stats: {
+      totalQuizzesGenerated: totalQuizzes,
+      totalQuizzesSubmitted: totalSubmitted,
+      averageScore:          avgScore,          // out of 10
+      bestScore:             bestScore,          // out of 10
+      averagePercentage:     avgPercentage ? `${avgPercentage}%` : null,
+      levelBreakdown:        levelCounts,
+    },
+    topicBreakdown,
+    quizHistory,
+    studyPlans,
+    reminderStats,
+  });
+});
+
 module.exports = {
   getProfile,
   updateProfile,
   getActiveStudyPlan,
+  getProgress,
   createReminder,
   getReminders,
   completeReminder,

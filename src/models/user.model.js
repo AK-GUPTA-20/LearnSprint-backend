@@ -100,6 +100,11 @@ const quizHistorySchema = new Schema(
     totalQuestions: { type: Number, default: 10 },
     questions:      [quizQuestionSchema],   // stored for scoring on submit
     isSubmitted:    { type: Boolean, default: false },
+    // Populated after /assessments/submit
+    score:          { type: Number, min: 0, max: 10, default: null },   // correct count
+    percentage:     { type: Number, min: 0, max: 100, default: null },  // e.g. 70.00
+    classification: { type: String, enum: ["beginner", "intermediate", "advanced"], default: null },
+    submittedAt:    { type: Date, default: null },
     generatedAt:    { type: Date, default: Date.now },
   },
   { _id: true }  // _id acts as quizId for submit
